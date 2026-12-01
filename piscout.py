@@ -1,7 +1,7 @@
-
 #!/usr/bin/env python3
 
 import socket
+import string
 import subprocess
 import time
 
@@ -11,6 +11,7 @@ from digitalio import DigitalInOut, Direction, Pull
 from PIL import Image, ImageDraw, ImageFont
 
 from wifi_scanner import scan_networks
+from wifi_connection import connect_to_wifi, disconnect_wifi, forget_wifi_network
 from nmap_scanner import discover_hosts, scan_tcp_ports
 from network_tools import (
     ping_gateway,
@@ -34,6 +35,15 @@ MENU = [
     "Network Tools",
     "Nmap Scanner",
 ]
+
+WIFI_PASSWORD_CHARS = (
+    string.ascii_lowercase
+    + string.ascii_uppercase
+    + string.digits
+    + string.punctuation
+    + " "
+)
+WIFI_PASSWORD_MAX_LENGTH = 64
 
 TOOLS = [
     "Gateway Ping",
@@ -94,6 +104,15 @@ tool_selected = 0
 networks = []
 network_selected = 0
 scan_error = None
+selected_wifi_ssid = ""
+password_buffer = ""
+password_char_index = 0
+wifi_result_title = "WiFi"
+wifi_result_lines = []
+wifi_result_return_screen = "menu"
+disconnect_return_screen = "dashboard"
+forget_return_screen = "details"
+forget_selected_ssid = ""
 
 tool_result = []
 
@@ -182,11 +201,13 @@ def format_result(value):
 
 def show_menu():
     lines = [
-        "PiScout v0.8",
+        "PiScout v0.9",
         "--------------------"
     ]
 
-    for index, item in enumerate(MENU):
+    start, visible = get_visible_items(MENU, selected, count=4)
+
+    for index, item in enumerate(visible, start):
         prefix = ">" if index == selected else " "
         lines.append(f"{prefix}{item}")
 
@@ -253,13 +274,18 @@ def get_wifi_info():
 
 def show_dashboard():
     ssid, ip, signal = get_wifi_info()
+    disconnect_action = (
+        "B: Disconnect"
+        if ssid != "Not connected"
+        else "B: Scan Networks"
+    )
 
     display([
         "WiFi Dashboard",
-        "--------------------",
         f"SSID: {ssid[:15]}",
         f"IP: {ip}",
         f"Signal: {signal[:13]}",
+        disconnect_action,
         "Left: Back"
     ])
 
@@ -344,12 +370,142 @@ def show_network_details():
 
     display([
         "WiFi Details",
-        "--------------------",
         f"SSID: {str(ssid)[:15]}",
         f"Signal: {signal}",
         f"Channel: {channel}",
-        f"Sec: {str(security)[:16]}"
+        f"Sec: {str(security)[:16]}",
+        "C: Join  B: Forget",
     ])
+
+def show_forget_confirmation():
+    display([
+        "Forget saved WiFi?",
+        f"SSID: {forget_selected_ssid[:15]}",
+        "Saved key removed",
+        "May drop SSH link",
+        "Center: Forget",
+        "A: Cancel",
+    ])
+
+
+def show_wifi_password_entry():
+    ssid = str(selected_wifi_ssid)[:21]
+    mask = "*" * min(len(password_buffer), 12)
+    if len(password_buffer) > 12:
+        mask += "+"
+
+    display([
+        "Join WiFi (A:back)",
+        f"SSID: {ssid}",
+        f"Key: {mask}",
+        f"Char: {WIFI_PASSWORD_CHARS[password_char_index]}",
+        "Up/Dn choose R:add",
+        "L:del B:clear C:join",
+    ])
+
+
+def show_wifi_result():
+    display([
+        wifi_result_title[:21],
+        "--------------------",
+        *wifi_result_lines[:3],
+        "Left: Back",
+    ])
+
+
+def show_disconnect_confirmation():
+    ssid, _, _ = get_wifi_info()
+    if ssid == "Not connected":
+        display([
+            "WiFi already",
+            "disconnected",
+            "Left: Back",
+        ])
+        return
+
+    display([
+        "Leave WiFi?",
+        "--------------------",
+        f"SSID: {ssid[:15]}",
+        "Center: Disconnect",
+        "A: Cancel",
+    ])
+
+
+def perform_wifi_connect(ssid, password=None):
+    global screen, wifi_result_title
+    global wifi_result_lines, wifi_result_return_screen
+
+    show_message("WiFi", "Connecting...")
+    wifi_result_return_screen = "details"
+
+    try:
+        connect_to_wifi(ssid, password)
+        connected_ssid, ip, _ = get_wifi_info()
+        wifi_result_title = "Connected"
+        wifi_result_lines = [
+            f"SSID: {connected_ssid[:15]}",
+            f"IP: {ip[:16]}",
+        ]
+    except Exception as error:
+        wifi_result_title = "Connect failed"
+        message = str(error)
+        wifi_result_lines = [
+            message[index:index + 21]
+            for index in range(0, len(message), 21)
+        ][:3] or ["Unknown error"]
+        print(f"WiFi connect error: {error}")
+
+    screen = "wifi_result"
+
+
+def perform_wifi_disconnect():
+    global screen, wifi_result_title
+    global wifi_result_lines, wifi_result_return_screen
+
+    show_message("WiFi", "Disconnecting...")
+    wifi_result_return_screen = "dashboard"
+
+    try:
+        disconnect_wifi()
+        wifi_result_title = "Disconnected"
+        wifi_result_lines = ["Left the WiFi network"]
+    except Exception as error:
+        wifi_result_title = "Disconnect failed"
+        message = str(error)
+        wifi_result_lines = [
+            message[index:index + 21]
+            for index in range(0, len(message), 21)
+        ][:3] or ["Unknown error"]
+        print(f"WiFi disconnect error: {error}")
+
+    screen = "wifi_result"
+
+def perform_wifi_forget(ssid):
+    global screen, wifi_result_title
+    global wifi_result_lines, wifi_result_return_screen
+
+    show_message("WiFi", "Forgetting network...")
+    wifi_result_return_screen = "details"
+
+    try:
+        forget_wifi_network(ssid)
+        wifi_result_title = "Network forgotten"
+        wifi_result_lines = [
+            f"SSID: {ssid[:15]}",
+            "Saved profile removed",
+            "Center: enter new key",
+        ]
+    except Exception as error:
+        wifi_result_title = "Forget failed"
+        message = str(error)
+        wifi_result_lines = [
+            message[index:index + 21]
+            for index in range(0, len(message), 21)
+        ][:3] or ["Unknown error"]
+        print(f"WiFi forget error: {error}")
+
+    screen = "wifi_result"
 
 
 # ============================================================
@@ -648,6 +804,15 @@ def redraw():
     elif screen == "details":
         show_network_details()
 
+    elif screen == "password":
+        show_wifi_password_entry()
+
+    elif screen == "wifi_result":
+        show_wifi_result()
+
+    elif screen == "disconnect_confirm":
+        show_disconnect_confirmation()
+
     elif screen == "tools":
         show_tools_menu()
 
@@ -666,6 +831,9 @@ def redraw():
     elif screen == "ports":
         show_port_results()
 
+    elif screen == "forget_confirm":
+        show_forget_confirmation()
+
 
 # ============================================================
 # JOYSTICK / BUTTON NAVIGATION
@@ -677,10 +845,23 @@ def handle_button(name):
     global network_selected, host_selected
     global host_menu_selected, port_selected
     global last_refresh
+    global selected_wifi_ssid, password_buffer, password_char_index
+    global wifi_result_title, wifi_result_lines
+    global wifi_result_return_screen
+    global disconnect_return_screen
+    global forget_return_screen, forget_selected_ssid
 
-    # A always returns to the main menu.
+    # A cancels password entry, or returns to the main menu elsewhere.
     if name == "A":
-        screen = "menu"
+        if screen == "password":
+            password_buffer = ""
+            screen = "details"
+        elif screen == "disconnect_confirm":
+            screen = disconnect_return_screen
+        elif screen == "forget_confirm":
+            screen = forget_return_screen
+        else:
+            screen = "menu"
         redraw()
         return
 
@@ -713,6 +894,14 @@ def handle_button(name):
         if name == "LEFT":
             screen = "menu"
 
+        elif name == "B":
+            if get_wifi_info()[0] == "Not connected":
+                screen = "scanner"
+                perform_wifi_scan()
+            else:
+                disconnect_return_screen = "dashboard"
+                screen = "disconnect_confirm"
+
     # WIFI SCANNER
     elif screen == "scanner":
         if name == "UP" and networks:
@@ -739,9 +928,82 @@ def handle_button(name):
         if name == "LEFT":
             screen = "scanner"
 
+        elif name in ("CENTER", "RIGHT") and networks:
+            network = networks[network_selected]
+            ssid = str(wifi_field(network, "ssid", ""))
+            security = str(wifi_field(network, "security", "Unknown"))
+
+            if not ssid or ssid == "<Hidden>":
+                wifi_result_title = "Cannot connect"
+                wifi_result_lines = ["Hidden SSID unsupported"]
+                wifi_result_return_screen = "details"
+                screen = "wifi_result"
+
+            elif security.lower() == "open":
+                perform_wifi_connect(ssid)
+
+            else:
+                selected_wifi_ssid = ssid
+                password_buffer = ""
+                password_char_index = 0
+                screen = "password"
+
         elif name == "B":
-            screen = "scanner"
-            perform_wifi_scan()
+            if networks:
+                forget_selected_ssid = str(
+                    wifi_field(networks[network_selected], "ssid", "")
+                )
+                forget_return_screen = "details"
+                screen = "forget_confirm"
+
+    # PASSWORD ENTRY. Use the joystick to select and append one character at a time.
+    elif screen == "password":
+        if name == "UP":
+            password_char_index = (
+                password_char_index - 1
+            ) % len(WIFI_PASSWORD_CHARS)
+
+        elif name == "DOWN":
+            password_char_index = (
+                password_char_index + 1
+            ) % len(WIFI_PASSWORD_CHARS)
+
+        elif name == "RIGHT" and len(password_buffer) < WIFI_PASSWORD_MAX_LENGTH:
+            password_buffer += WIFI_PASSWORD_CHARS[password_char_index]
+
+        elif name == "LEFT" and password_buffer:
+            password_buffer = password_buffer[:-1]
+
+        elif name == "B":
+            password_buffer = ""
+
+        elif name == "CENTER":
+            perform_wifi_connect(
+                selected_wifi_ssid,
+                password_buffer,
+            )
+
+    # Confirm before disconnecting the current Wi-Fi connection.
+    elif screen == "disconnect_confirm":
+        if name in ("CENTER", "RIGHT"):
+            if get_wifi_info()[0] == "Not connected":
+                screen = disconnect_return_screen
+            else:
+                perform_wifi_disconnect()
+
+        elif name == "LEFT":
+            screen = disconnect_return_screen
+
+    elif screen == "forget_confirm":
+        if name in ("CENTER", "RIGHT"):
+            perform_wifi_forget(forget_selected_ssid)
+
+        elif name == "LEFT":
+            screen = forget_return_screen
+
+    elif screen == "wifi_result":
+        if name == "LEFT":
+            screen = wifi_result_return_screen
 
     # NETWORK TOOLS
     elif screen == "tools":
@@ -850,7 +1112,7 @@ def handle_button(name):
 def main():
     global last_refresh
 
-    print("Starting PiScout v0.8")
+    print("Starting PiScout v0.9")
 
     previous_states = {
         name: False for name in buttons
