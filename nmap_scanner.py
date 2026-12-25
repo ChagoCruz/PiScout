@@ -137,6 +137,8 @@ def scan_tcp_ports(ip):
         [
             "nmap",
             "-sT",
+            "-sV",
+            "--version-light",
             "-F",
             "-n",
             "-oX", "-",
@@ -144,7 +146,7 @@ def scan_tcp_ports(ip):
         ],
         capture_output=True,
         text=True,
-        timeout=120
+        timeout=180
     )
 
     if result.returncode != 0:
@@ -165,6 +167,21 @@ def scan_tcp_ports(ip):
         state = port.find("state")
         service = port.find("service")
 
+        service_name = (
+            service.get("name", "unknown")
+            if service is not None else "unknown"
+        )
+        product = service.get("product", "") if service is not None else ""
+        version = service.get("version", "") if service is not None else ""
+        extra_info = service.get("extrainfo", "") if service is not None else ""
+        cpes = []
+        if service is not None:
+            cpes = [
+                cpe.text.strip()
+                for cpe in service.findall("cpe")
+                if cpe.text and cpe.text.strip()
+            ]
+
         ports.append({
             "port": int(port.get("portid")),
             "protocol": port.get("protocol", "tcp"),
@@ -172,10 +189,12 @@ def scan_tcp_ports(ip):
                 state.get("state", "unknown")
                 if state is not None else "unknown"
             ),
-            "service": (
-                service.get("name", "unknown")
-                if service is not None else "unknown"
-            )
+            "service": service_name,
+            "product": product,
+            "version": version,
+            "extra_info": extra_info,
+            "cpes": cpes,
+            "cpe": cpes[0] if cpes else None,
         })
 
     # Count port states

@@ -3,6 +3,7 @@
 import socket
 import string
 import subprocess
+import textwrap
 import time
 
 import board
@@ -13,6 +14,15 @@ from PIL import Image, ImageDraw, ImageFont
 from wifi_scanner import scan_networks
 from wifi_connection import connect_to_wifi, disconnect_wifi, forget_wifi_network
 from nmap_scanner import discover_hosts, scan_tcp_ports
+from nvd_client import NVDLookupError, lookup_cves_for_cpe
+from scan_history import (
+    create_scan_session,
+    get_host_dashboard,
+    get_hosts_with_open_ports,
+    get_networks_with_results,
+    save_port_cve_matches,
+    save_port_scan,
+)
 from network_tools import (
     ping_gateway,
     ping_internet,
@@ -34,6 +44,7 @@ MENU = [
     "Network Scanner",
     "Network Tools",
     "Nmap Scanner",
+    "Scan Results",
 ]
 
 WIFI_PASSWORD_CHARS = (
@@ -126,6 +137,20 @@ host_menu_selected = 0
 port_scan_result = None
 port_scan_error = None
 port_selected = 0
+nvd_results = []
+nvd_error = None
+nvd_from_cache = False
+nvd_cpe = None
+nvd_selected = 0
+scan_session_id = None
+
+saved_networks = []
+saved_network_selected = 0
+saved_hosts = []
+saved_host_selected = 0
+saved_host = None
+saved_port_selected = 0
+saved_cve_selected = 0
 
 last_refresh = 0
 
@@ -567,7 +592,7 @@ def show_tool_result():
 # ============================================================
 
 def perform_host_discovery():
-    global hosts, host_selected, host_subnet, host_error
+    global hosts, host_selected, host_subnet, host_error, scan_session_id
 
     display([
         "Nmap Scanner",
@@ -581,9 +606,12 @@ def perform_host_discovery():
         hosts = list(hosts or [])
         host_selected = 0
         host_error = None
+        ssid = get_wifi_info()[0]
+        scan_session_id = create_scan_session(ssid, host_subnet, hosts)
 
     except Exception as error:
         hosts = []
+        scan_session_id = None
         host_error = str(error)
         print(f"Host discovery error: {error}")
 
@@ -702,6 +730,10 @@ def perform_port_scan():
         port_scan_result = scan_tcp_ports(host["ip"])
         port_scan_error = None
         port_selected = 0
+        try:
+            save_port_scan(scan_session_id, host, port_scan_result)
+        except Exception as storage_error:
+            print(f"Could not save port scan history: {storage_error}")
 
         print(
             f"TCP scan complete: {host['ip']} - "
@@ -764,7 +796,7 @@ def show_port_results():
         return
 
     start, visible = get_visible_items(
-        open_ports, port_selected, count=3
+        open_ports, port_selected, count=2
     )
 
     lines = [
@@ -778,12 +810,252 @@ def show_port_results():
 
     for index, port in enumerate(visible, start):
         prefix = ">" if index == port_selected else " "
+        software = port.get("product") or port["service"]
+        version = port.get("version") or ""
 
         lines.append(
-            f"{prefix}{port['port']} "
-            f"{port['service'][:12]}"
+            f"{prefix}{port['port']} {software} {version}"
         )
 
+    lines.append("C: NVD  B: Scan")
+
+    display(lines)
+
+
+def perform_nvd_lookup():
+    global nvd_results, nvd_error, nvd_from_cache, nvd_cpe, nvd_selected
+
+    open_ports = get_open_ports()
+    if not open_ports or port_selected >= len(open_ports):
+        return
+
+    port = open_ports[port_selected]
+    nvd_cpe = port.get("cpe")
+    nvd_results = []
+    nvd_error = None
+    nvd_from_cache = False
+    nvd_selected = 0
+
+    display([
+        "NVD CVE Lookup",
+        "--------------------",
+        "Checking Nmap CPE...",
+        "Please wait",
+    ])
+
+    try:
+        nvd_results, nvd_from_cache = lookup_cves_for_cpe(nvd_cpe)
+        if port_scan_result and port_selected < len(open_ports):
+            selected_port = open_ports[port_selected]
+            host_ip = (
+                hosts[host_selected].get("ip", "")
+                if host_selected < len(hosts) else ""
+            )
+            try:
+                save_port_cve_matches(
+                    scan_session_id,
+                    host_ip,
+                    selected_port.get("port"),
+                    selected_port.get("protocol", "tcp"),
+                    nvd_cpe,
+                    nvd_results,
+                )
+            except Exception as storage_error:
+                print(f"Could not save CVE match history: {storage_error}")
+    except NVDLookupError as error:
+        nvd_error = str(error)
+    except Exception as error:
+        nvd_error = "Lookup failed: " + str(error)
+
+
+def show_nvd_results():
+    if nvd_error:
+        display([
+            "NVD Lookup",
+            "--------------------",
+            nvd_error[:21],
+            "",
+            "C: Try again",
+            "Left: Back",
+        ])
+        return
+
+    if not nvd_results:
+        display([
+            "NVD CVE Lookup",
+            "--------------------",
+            "No matching CVEs",
+            "for this CPE.",
+            "This is not proof",
+            "of no risk. Left:Back",
+        ])
+        return
+
+    record = nvd_results[nvd_selected]
+    source = "cached" if nvd_from_cache else "NVD"
+    lines = [
+        f"{source} {nvd_selected + 1}/{len(nvd_results)}",
+        record["cve_id"],
+        f"{record['severity']} "
+        f"{record['cvss_score'] if record['cvss_score'] is not None else 'N/A'}"
+        + (f" v{record['cvss_version']}" if record["cvss_version"] else ""),
+    ]
+    lines.extend(textwrap.wrap(record["description"], width=21)[:2])
+    lines.append("Up/Down browse Left")
+    display(lines)
+
+
+# ============================================================
+# SAVED SCAN RESULTS
+# ============================================================
+
+def refresh_saved_networks():
+    global saved_networks, saved_network_selected
+    saved_networks = get_networks_with_results()
+    saved_network_selected = 0
+
+
+def open_saved_network():
+    global saved_hosts, saved_host_selected, saved_port_selected
+    global saved_cve_selected, saved_host
+
+    if not saved_networks:
+        return
+    network = saved_networks[saved_network_selected]
+    saved_hosts = get_hosts_with_open_ports(network["session_id"])
+    saved_host_selected = 0
+    saved_port_selected = 0
+    saved_cve_selected = 0
+    saved_host = None
+
+
+def open_saved_host():
+    global saved_host, saved_port_selected, saved_cve_selected
+
+    if not saved_hosts or not saved_networks:
+        return
+    network = saved_networks[saved_network_selected]
+    selected_host = saved_hosts[saved_host_selected]
+    saved_host = get_host_dashboard(
+        network["session_id"], selected_host["host_id"]
+    )
+    saved_port_selected = 0
+    saved_cve_selected = 0
+
+
+def get_saved_host_name(host):
+    return str(host.get("name") or host.get("hostname") or host.get("ip"))
+
+
+def show_saved_networks():
+    if not saved_networks:
+        display([
+            "Scan Results",
+            "--------------------",
+            "No saved open-port",
+            "results yet.",
+            "Scan a host first.",
+            "B: Refresh",
+        ])
+        return
+
+    start, visible = get_visible_items(
+        saved_networks, saved_network_selected, count=4
+    )
+    lines = ["Saved Scan Networks", "--------------------"]
+    for index, network in enumerate(visible, start):
+        prefix = ">" if index == saved_network_selected else " "
+        label = network["ssid"]
+        lines.append(
+            f"{prefix}{label[:12]} {network['host_count']} hosts"
+        )
+    display(lines)
+
+
+def show_saved_hosts():
+    if not saved_networks:
+        display(["Scan Results", "No saved network", "Left: Back"])
+        return
+
+    network = saved_networks[saved_network_selected]
+    start, visible = get_visible_items(
+        saved_hosts, saved_host_selected, count=2
+    )
+    lines = [
+        network["ssid"][:21],
+        network["subnet"][:21],
+        "--------------------",
+    ]
+    for index, host in enumerate(visible, start):
+        prefix = ">" if index == saved_host_selected else " "
+        lines.append(
+            f"{prefix}{get_saved_host_name(host)[:13]} "
+            f"{host['open_port_count']}p {host['cve_count']}c"
+        )
+    lines.append("C: Open  L: Networks")
+    display(lines)
+
+
+def show_saved_host_dashboard():
+    if not saved_host:
+        display(["Saved host", "No data", "Left: Back"])
+        return
+
+    ports = saved_host["ports"]
+    if not ports:
+        display([
+            get_saved_host_name(saved_host)[:21],
+            f"IP: {saved_host['ip']}",
+            f"MAC: {saved_host.get('mac') or 'Unknown'}"[:21],
+            "No saved open ports",
+            "Left: Back",
+        ])
+        return
+
+    port = ports[saved_port_selected]
+    software = port.get("product") or port.get("service") or "unknown"
+    version = port.get("version") or ""
+    lines = [
+        get_saved_host_name(saved_host)[:21],
+        f"IP: {saved_host['ip']}",
+        f"MAC: {saved_host.get('mac') or 'Unknown'}"[:21],
+        f"Port {saved_port_selected + 1}/{len(ports)} "
+        f"{port['port']}/{port['protocol']}",
+        f"{software} {version}"[:21],
+        f"C:CVEs {len(port['cves'])}  L:Back",
+    ]
+    display(lines)
+
+
+def show_saved_port_cves():
+    if not saved_host or not saved_host["ports"]:
+        display(["Saved CVEs", "No saved port", "Left: Back"])
+        return
+
+    port = saved_host["ports"][saved_port_selected]
+    cves = port["cves"]
+    if not cves:
+        display([
+            f"Port {port['port']} {port['service']}"[:21],
+            "No saved CVE matches",
+            "for this port.",
+            "Run an NVD lookup",
+            "from Port Scan Results.",
+            "Left: Back",
+        ])
+        return
+
+    cve = cves[saved_cve_selected]
+    score = cve.get("cvss_score")
+    lines = [
+        f"CVE {saved_cve_selected + 1}/{len(cves)}",
+        cve["cve_id"],
+        f"{cve.get('severity') or 'UNSCORED'} "
+        f"{score if score is not None else 'N/A'}"
+        + (f" v{cve['cvss_version']}" if cve.get("cvss_version") else ""),
+    ]
+    lines.extend(textwrap.wrap(cve.get("description", ""), width=21)[:2])
+    lines.append("Up/Down browse Left")
     display(lines)
 
 
@@ -831,6 +1103,21 @@ def redraw():
     elif screen == "ports":
         show_port_results()
 
+    elif screen == "cves":
+        show_nvd_results()
+
+    elif screen == "saved_networks":
+        show_saved_networks()
+
+    elif screen == "saved_hosts":
+        show_saved_hosts()
+
+    elif screen == "saved_host":
+        show_saved_host_dashboard()
+
+    elif screen == "saved_cves":
+        show_saved_port_cves()
+
     elif screen == "forget_confirm":
         show_forget_confirmation()
 
@@ -844,6 +1131,9 @@ def handle_button(name):
     global selected, tool_selected
     global network_selected, host_selected
     global host_menu_selected, port_selected
+    global nvd_selected
+    global saved_network_selected, saved_host_selected
+    global saved_port_selected, saved_cve_selected
     global last_refresh
     global selected_wifi_ssid, password_buffer, password_char_index
     global wifi_result_title, wifi_result_lines
@@ -888,6 +1178,10 @@ def handle_button(name):
             elif selected == 3:
                 screen = "hosts"
                 perform_host_discovery()
+
+            elif selected == 4:
+                refresh_saved_networks()
+                screen = "saved_networks"
 
     # WIFI DASHBOARD
     elif screen == "dashboard":
@@ -1099,8 +1393,107 @@ def handle_button(name):
         elif name == "B":
             perform_port_scan()
 
+        elif name in ("CENTER", "RIGHT") and open_ports:
+            perform_nvd_lookup()
+            screen = "cves"
+
         elif name == "LEFT":
             screen = "host_menu"
+
+    # NVD LOOKUP RESULTS
+    elif screen == "cves":
+        if name == "UP" and nvd_results:
+            nvd_selected = (nvd_selected - 1) % len(nvd_results)
+
+        elif name == "DOWN" and nvd_results:
+            nvd_selected = (nvd_selected + 1) % len(nvd_results)
+
+        elif name in ("CENTER", "RIGHT") and nvd_error:
+            perform_nvd_lookup()
+
+        elif name == "LEFT":
+            screen = "ports"
+
+    # SAVED NETWORK SCAN RESULTS
+    elif screen == "saved_networks":
+        if name == "UP" and saved_networks:
+            saved_network_selected = (
+                saved_network_selected - 1
+            ) % len(saved_networks)
+
+        elif name == "DOWN" and saved_networks:
+            saved_network_selected = (
+                saved_network_selected + 1
+            ) % len(saved_networks)
+
+        elif name in ("CENTER", "RIGHT") and saved_networks:
+            open_saved_network()
+            screen = "saved_hosts"
+
+        elif name == "B":
+            refresh_saved_networks()
+
+        elif name == "LEFT":
+            screen = "menu"
+
+    # HOSTS WITH SAVED OPEN PORTS
+    elif screen == "saved_hosts":
+        if name == "UP" and saved_hosts:
+            saved_host_selected = (
+                saved_host_selected - 1
+            ) % len(saved_hosts)
+
+        elif name == "DOWN" and saved_hosts:
+            saved_host_selected = (
+                saved_host_selected + 1
+            ) % len(saved_hosts)
+
+        elif name in ("CENTER", "RIGHT") and saved_hosts:
+            open_saved_host()
+            screen = "saved_host"
+
+        elif name == "LEFT":
+            screen = "saved_networks"
+
+    # SAVED HOST PORT DASHBOARD
+    elif screen == "saved_host":
+        saved_ports = saved_host.get("ports", []) if saved_host else []
+
+        if name == "UP" and saved_ports:
+            saved_port_selected = (
+                saved_port_selected - 1
+            ) % len(saved_ports)
+
+        elif name == "DOWN" and saved_ports:
+            saved_port_selected = (
+                saved_port_selected + 1
+            ) % len(saved_ports)
+
+        elif name in ("CENTER", "RIGHT") and saved_ports:
+            saved_cve_selected = 0
+            screen = "saved_cves"
+
+        elif name == "LEFT":
+            screen = "saved_hosts"
+
+    # CVE RECORDS SAVED FOR A PORT
+    elif screen == "saved_cves":
+        selected_cves = []
+        if saved_host and saved_host.get("ports"):
+            selected_cves = saved_host["ports"][saved_port_selected]["cves"]
+
+        if name == "UP" and selected_cves:
+            saved_cve_selected = (
+                saved_cve_selected - 1
+            ) % len(selected_cves)
+
+        elif name == "DOWN" and selected_cves:
+            saved_cve_selected = (
+                saved_cve_selected + 1
+            ) % len(selected_cves)
+
+        elif name == "LEFT":
+            screen = "saved_host"
 
     redraw()
 
